@@ -79,8 +79,11 @@ SERVER_WAIT_TIMEOUT = 180  # seconds
 EXTRAS = {
     "sageattention": (
         "sageattention", "sageattention",
-        "SageAttention needs a prebuilt wheel matching your torch/CUDA; "
-        "see https://github.com/thu-ml/SageAttention for supported versions.",
+        "On Windows the PyPI release is old (1.0.6); the launcher "
+        "installs the woct0rdho prebuilt wheel for torch 2.10+ instead "
+        "(cu130 for CUDA 13, cu128 for CUDA 12.8). Other torch/CUDA "
+        "combinations fall back to the PyPI package. "
+        "See https://github.com/woct0rdho/SageAttention/releases.",
     ),
     "flash-attn": (
         "flash-attn", "flash_attn",
@@ -100,6 +103,20 @@ EXTRAS = {
         "matches your Python/torch combination it cannot be installed. "
         "See https://github.com/triton-lang/triton-windows.",
     ),
+}
+# SageAttention Windows wheels (woct0rdho builds, v2.2.0-windows.post6),
+# keyed by the torch CUDA version ("13.0" for cu130, "12.8" for cu128).
+# The PyPI sageattention release is old (1.0.6) and has no usable Windows
+# build, so on Windows the launcher installs the matching prebuilt wheel
+# for torch 2.10+. The wheels are cp310-abi3, so they work on Python
+# 3.10+. Other torch/CUDA combinations fall back to the PyPI package.
+SAGEATTENTION_WINDOWS_WHEELS = {
+    "12.8": "https://github.com/woct0rdho/SageAttention/releases/download/"
+            "v2.2.0-windows.post6/sageattention-2.2.0+cu128torch2.10.0andhigher"
+            ".post6-cp310-abi3-win_amd64.whl",
+    "13.0": "https://github.com/woct0rdho/SageAttention/releases/download/"
+            "v2.2.0-windows.post6/sageattention-2.2.0+cu130torch2.10.0andhigher"
+            ".post6-cp310-abi3-win_amd64.whl",
 }
 # PyTorch (major, minor) -> triton-windows upper bound (exclusive).
 # Each torch minor pairs with exactly one triton minor, and a newer
@@ -528,6 +545,39 @@ def torch_version(python: Path):
         return None
 
 
+def torch_cuda_version(python: Path):
+    """Return the installed torch CUDA version (e.g. "13.0"), or None."""
+    try:
+        result = subprocess.run(
+            [str(python), "-c",
+             "import torch; print(torch.version.cuda)"],
+            capture_output=True, text=True, timeout=120,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+    version = result.stdout.strip()
+    return version or None
+
+
+def sageattention_package(python: Path) -> str:
+    """pip requirement for sageattention on this platform.
+
+    On Windows the PyPI release is old (1.0.6) with no usable Windows
+    build, so for torch 2.10+ the matching woct0rdho prebuilt wheel is
+    used (cu130 for CUDA 13, cu128 for CUDA 12.8). Anything else falls
+    back to the PyPI package, as before.
+    """
+    if os.name != "nt":
+        return "sageattention"
+    version = torch_version(python)
+    if version is None or version < (2, 10):
+        return "sageattention"
+    wheel = SAGEATTENTION_WINDOWS_WHEELS.get(torch_cuda_version(python))
+    return wheel if wheel else "sageattention"
+
+
 def triton_package(python: Path) -> str:
     """pip requirement for triton on this platform.
 
@@ -558,6 +608,8 @@ def install_extra(python: Path, name: str) -> bool:
         return True
     if name == "triton":
         package = triton_package(python)
+    if name == "sageattention":
+        package = sageattention_package(python)
     log(f"Installing extra '{name}' ({package}) ...")
     result = pip_install(python, ["--only-binary", ":all:", package], check=False)
     if result.returncode == 0:
