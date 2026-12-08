@@ -19,7 +19,10 @@ One-command setup + launch for ComfyUI:
      server) to a timestamped file under ./logs/, so the full log can
      be viewed from the beginning even after it scrolls past the
      console window's scrollback limit. Use --log-file PATH to choose
-     the file, or --no-log to turn this off.
+     the file, or --no-log to turn this off. On Windows the console
+     scrollback buffer is also enlarged to 9999 lines at startup, so
+     the startup window itself can be scrolled back through the
+     complete log (start.bat does the same with `mode con`).
 
 On Windows the launcher also installs a small startup hook in the venv
 (a .pth file plus a helper module) that silences the harmless WinError
@@ -298,6 +301,55 @@ def setup_logging(log_file=None, save_log=True):
     if not log_file:
         _prune_logs()
     return path
+
+
+def ensure_console_scrollback(lines: int = 9999) -> None:
+    """Enlarge the Windows console scrollback buffer (default 9999 lines).
+
+    The classic Windows console keeps only a few hundred lines by
+    default, so a long startup log cannot be scrolled back to the
+    beginning in the startup window itself. Setting the screen buffer
+    height to the maximum (9999 lines) fixes that. Windows Terminal
+    uses its own history-size setting and may ignore this; the
+    complete log is always also saved under ./logs/. Never fails the
+    launch: any error here is silently ignored.
+    """
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class COORD(ctypes.Structure):
+            _fields_ = [("X", wintypes.SHORT), ("Y", wintypes.SHORT)]
+
+        class SMALL_RECT(ctypes.Structure):
+            _fields_ = [("Left", wintypes.SHORT), ("Top", wintypes.SHORT),
+                        ("Right", wintypes.SHORT),
+                        ("Bottom", wintypes.SHORT)]
+
+        class CONSOLE_SCREEN_BUFFER_INFO(ctypes.Structure):
+            _fields_ = [("dwSize", COORD),
+                        ("dwCursorPosition", COORD),
+                        ("wAttributes", wintypes.WORD),
+                        ("srWindow", SMALL_RECT),
+                        ("dwMaximumWindowSize", COORD)]
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        if not handle or handle == -1:
+            return
+        info = CONSOLE_SCREEN_BUFFER_INFO()
+        if not kernel32.GetConsoleScreenBufferInfo(
+                handle, ctypes.byref(info)):
+            return
+        if info.dwSize.Y >= lines:
+            return
+        # Buffer width must stay at least the window width.
+        width = max(info.dwSize.X, info.srWindow.Right + 1)
+        kernel32.SetConsoleScreenBufferSize(handle, COORD(width, lines))
+    except Exception:
+        pass
 
 
 def _child_env() -> dict:
@@ -1030,6 +1082,7 @@ def main() -> int:
     args = parse_args(config)
     comfyui_dir = Path(args.comfyui_dir).resolve()
 
+    ensure_console_scrollback()
     log_path = setup_logging(log_file=args.log_file,
                              save_log=not args.no_log)
     log("=== ComfyUI Launcher ===")

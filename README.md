@@ -12,6 +12,7 @@
 - 可選安裝加速函式庫：`--extras sageattention,flash-attn,llama-cpp,triton`（或寫在 `launcher.json` 的 `extras` 裡），已安裝的會自動跳過，安裝失敗只會警告、不會影響啟動
 - 自動過濾 Windows 上無害的 WinError 10054 asyncio 報錯（瀏覽器斷線時的 ConnectionResetError），其他錯誤照常顯示
 - 完整日誌自動保存到 `logs/` 資料夾（每次啟動一個帶時間戳的檔案，例如 `logs/launcher-20261208-050906.log`），包含啟動器、pip、git 和 ComfyUI 伺服器的全部輸出；主控台視窗捲不回開頭時，打開日誌檔就能從頭看完整內容。自動只保留最近 20 份
+- 啟動視窗本身也能看完整日誌：`start.bat` 和啟動器會把 Windows 主控台的捲動緩衝區放大到上限 9999 行，啟動後在視窗裡往上捲就能回到日誌開頭（Windows Terminal 用它自己的歷史記錄大小設定，見下方常見問題）
 - 支援更新 ComfyUI、更換端口、傳遞額外啟動參數
 - 設定可寫在 `launcher.json` 裡永久保存
 
@@ -94,7 +95,8 @@ start.bat --port 8189 --update
 先試 `start.bat --reinstall`。若仍失敗，把視窗裡的錯誤訊息貼出來檢查。
 
 **主控台視窗的日志捲不回開頭，怎麼看完整日志？**
-啟動器每次啟動都會把完整輸出（啟動器、pip、git、ComfyUI 伺服器）保存到 `logs/` 資料夾裡帶時間戳的檔案，啟動時第一行附近會印出完整路徑（`Full log: ...`）。用記事本打開那個檔案就能從頭看，也可以直接把整個檔案發給別人幫忙排查。`logs/` 裡自動只保留最近 20 份。不想保存的話用 `start.bat --no-log`，或在 `launcher.json` 裡寫 `"save_log": false`。
+啟動視窗本身：`start.bat` 和啟動器會把 Windows 主控台的捲動緩衝區放大到上限 9999 行，在啟動視窗裡往上捲就能回到日誌開頭。如果用的是 Windows Terminal，它有自己的歷史記錄大小設定（預設約 9001 行），捲不夠的話到「設定 → 設定檔 → 進階 → 歷史記錄大小」調大。
+另外，啟動器每次啟動都會把完整輸出（啟動器、pip、git、ComfyUI 伺服器）保存到 `logs/` 資料夾裡帶時間戳的檔案，啟動時第一行附近會印出完整路徑（`Full log: ...`）。用記事本打開那個檔案就能從頭看，也可以直接把整個檔案發給別人幫忙排查。`logs/` 裡自動只保留最近 20 份。不想保存的話用 `start.bat --no-log`，或在 `launcher.json` 裡寫 `"save_log": false`。
 
 **出現 No matching distribution found for torch？**
 通常是 Python 版本和 PyTorch 下載來源不匹配：例如 Python 3.13 沒有 CUDA 12.1 的 PyTorch，而 RTX 50 系列顯卡必須用 CUDA 12.8 以上。啟動器會自動從最新的 CUDA 版本開始嘗試，失敗時依序換舊版本；也可以手動指定，例如 `start.bat --reinstall --torch-index https://download.pytorch.org/whl/cu130`。
