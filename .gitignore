@@ -12,3 +12,4 @@ __pycache__/
 
 # Logs and local state
 *.log
+logs/

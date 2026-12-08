@@ -15,6 +15,11 @@ One-command setup + launch for ComfyUI:
      llama-cpp, triton). Each is skipped when already installed, and a
      failed install only warns — ComfyUI still launches.
   7. Starts the ComfyUI server and opens it in the browser.
+  8. Saves the complete output (launcher, pip, git and the ComfyUI
+     server) to a timestamped file under ./logs/, so the full log can
+     be viewed from the beginning even after it scrolls past the
+     console window's scrollback limit. Use --log-file PATH to choose
+     the file, or --no-log to turn this off.
 
 On Windows the launcher also installs a small startup hook in the venv
 (a .pth file plus a helper module) that silences the harmless WinError
@@ -28,19 +33,25 @@ Usage:
       python launcher.py --cpu --no-browser
       python launcher.py --extras sageattention,triton
       python launcher.py --check
+      python launcher.py --log-file my.log   (default: ./logs/)
 
 Persistent defaults live in launcher.json next to this file.
 Only the Python standard library is used.
 """
 
 import argparse
+import atexit
+import codecs
+import datetime
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 import webbrowser
@@ -57,6 +68,8 @@ MANAGER_DIRNAME = "ComfyUI-Manager"
 CLONE_ATTEMPTS = 3
 CLONE_RETRY_DELAY = 5  # seconds
 CONFIG_FILE = ROOT / "launcher.json"
+LOG_DIR = ROOT / "logs"
+LOG_KEEP = 20  # timestamped log files kept under ./logs/
 
 MIN_PYTHON = (3, 10)
 DEFAULT_PORT = 8188
@@ -181,6 +194,143 @@ except Exception:
 '''
 QUIET_PTH_CONTENT = QUIET_MARKER + "\nimport " + QUIET_MODULE_NAME + "\n"
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+_log_file = None  # open log file handle, set by setup_logging()
+
+
+class _Tee:
+    """Write to the console and the log file at the same time.
+
+    The console copy is written as-is. The file copy has ANSI colour
+    codes stripped and carriage returns turned into newlines, so
+    progress bars stay readable in a text editor. Every write is
+    flushed, so the log file is complete up to the last line even if
+    the launcher is killed.
+    """
+
+    def __init__(self, stream, file):
+        self._stream = stream
+        self._file = file
+        self.encoding = getattr(stream, "encoding", "utf-8")
+
+    def write(self, text):
+        try:
+            self._stream.write(text)
+        except UnicodeEncodeError:
+            # Console code page cannot show some character (e.g. an
+            # emoji in a custom node's log line); replace it there.
+            # The log file below still gets the original text.
+            self._stream.write(text.encode(self.encoding or "utf-8",
+                                           "replace").decode(
+                                               self.encoding or "utf-8",
+                                               "replace"))
+        self._stream.flush()
+        cleaned = _ANSI_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+        self._file.write(cleaned)
+        self._file.flush()
+        return len(text)
+
+    def flush(self):
+        self._stream.flush()
+        self._file.flush()
+
+    def isatty(self):
+        return self._stream.isatty()
+
+
+def _prune_logs() -> None:
+    """Keep only the newest LOG_KEEP timestamped logs under ./logs/."""
+    try:
+        logs = sorted(LOG_DIR.glob("launcher-*.log"),
+                      key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in logs[LOG_KEEP:]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def setup_logging(log_file=None, save_log=True):
+    """Mirror all launcher output to a log file; return its path or None.
+
+    Default: a new timestamped file under ./logs/ each run, so the
+    complete log can be viewed from the beginning after it scrolls
+    past the console scrollback limit. An explicit log_file path is
+    appended to instead. Failure to open the log only warns — the
+    launcher still runs with console output only.
+    """
+    global _log_file
+    if not save_log:
+        return None
+    if log_file:
+        path = Path(log_file).expanduser()
+        if not path.is_absolute():
+            path = ROOT / path
+        mode = "a"
+    else:
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = LOG_DIR / f"launcher-{stamp}.log"
+        mode = "w"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _log_file = open(path, mode, encoding="utf-8", errors="replace")
+    except OSError as exc:
+        print(f"[launcher] WARNING: could not open log file {path} "
+              f"({exc}); continuing without a log file.", flush=True)
+        return None
+    originals = {}
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        originals[name] = stream
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+        setattr(sys, name, _Tee(stream, _log_file))
+
+    def _close_logging():
+        # Restore the real streams before closing the file, otherwise
+        # the interpreter's shutdown flush writes to a closed file.
+        for name, stream in originals.items():
+            setattr(sys, name, stream)
+        _log_file.close()
+
+    atexit.register(_close_logging)
+    if not log_file:
+        _prune_logs()
+    return path
+
+
+def _child_env() -> dict:
+    """Environment for child processes: UTF-8, unbuffered Python output.
+
+    Keeps pip / git / ComfyUI output readable in the log file (no
+    mojibake from the Windows console code page) and flowing live
+    instead of arriving in buffered chunks.
+    """
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
+def _pump_output(proc: subprocess.Popen) -> None:
+    """Copy a child process's merged stdout/stderr to our stdout.
+
+    Our stdout is the tee (console + log file) when logging is on, so
+    the child's complete output lands in both places as it happens.
+    """
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    while True:
+        chunk = proc.stdout.read1(4096)
+        if not chunk:
+            break
+        sys.stdout.write(decoder.decode(chunk))
+        sys.stdout.flush()
+    tail = decoder.decode(b"", final=True)
+    if tail:
+        sys.stdout.write(tail)
+        sys.stdout.flush()
+
 
 def log(msg: str) -> None:
     print(f"[launcher] {msg}", flush=True)
@@ -192,12 +342,19 @@ def fail(msg: str, code: int = 1) -> "SystemExit":
 
 
 def run(cmd, cwd=None, check=True):
-    """Run a command, streaming output, and return the CompletedProcess."""
+    """Run a command, streaming output, and return the CompletedProcess.
+
+    The child's stdout and stderr are merged and copied to our stdout
+    as they arrive, so they reach both the console and the log file.
+    """
     log(" ".join(str(c) for c in cmd))
-    result = subprocess.run(cmd, cwd=cwd)
-    if check and result.returncode != 0:
-        raise fail(f"command failed (exit {result.returncode}): {' '.join(str(c) for c in cmd)}")
-    return result
+    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, env=_child_env())
+    _pump_output(proc)
+    returncode = proc.wait()
+    if check and returncode != 0:
+        raise fail(f"command failed (exit {returncode}): {' '.join(str(c) for c in cmd)}")
+    return subprocess.CompletedProcess(cmd, returncode)
 
 
 def venv_python() -> Path:
@@ -801,6 +958,8 @@ def load_config() -> dict:
         "torch_index": None,
         "install_manager": True,
         "extras": [],
+        "save_log": True,
+        "log_file": None,
     }
     if not CONFIG_FILE.exists():
         return defaults
@@ -851,6 +1010,14 @@ def parse_args(config: dict) -> argparse.Namespace:
                              "then exit without launching")
     parser.add_argument("--comfyui-dir", default=str(COMFYUI_DIR),
                         help="use an existing ComfyUI folder instead of ./ComfyUI")
+    parser.add_argument("--log-file", default=config.get("log_file"),
+                        metavar="PATH",
+                        help="append the complete log to this file "
+                             "instead of a new timestamped file under "
+                             "./logs/")
+    parser.add_argument("--no-log", action="store_true",
+                        default=not config.get("save_log", True),
+                        help="do not save the complete log to a file")
     parser.add_argument("extra", nargs=argparse.REMAINDER,
                         help="extra arguments passed to ComfyUI (after --)")
     args = parser.parse_args()
@@ -863,7 +1030,13 @@ def main() -> int:
     args = parse_args(config)
     comfyui_dir = Path(args.comfyui_dir).resolve()
 
+    log_path = setup_logging(log_file=args.log_file,
+                             save_log=not args.no_log)
     log("=== ComfyUI Launcher ===")
+    if log_path is not None:
+        log(f"Full log: {log_path}")
+        log("The complete log is saved there; open that file to view "
+            "it from the beginning.")
     check_python()
     if args.check:
         return check_status(venv_python(), comfyui_dir)
@@ -904,7 +1077,13 @@ def main() -> int:
     cmd += list(config.get("extra_args") or []) + args.extra
     log(f"Starting ComfyUI on {url} ...")
     log("Press Ctrl+C to stop.")
-    proc = subprocess.Popen(cmd, cwd=str(comfyui_dir))
+    proc = subprocess.Popen(cmd, cwd=str(comfyui_dir),
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, env=_child_env())
+    # Copy the server's output to the console and the log file live.
+    pump = threading.Thread(target=_pump_output, args=(proc,),
+                            daemon=True)
+    pump.start()
 
     try:
         if wait_for_server(host, port, proc, SERVER_WAIT_TIMEOUT):
@@ -913,11 +1092,15 @@ def main() -> int:
                 webbrowser.open(url)
         else:
             if proc.poll() is not None:
-                log("ComfyUI exited during startup; see the output above.")
+                pump.join(timeout=5)
+                log("ComfyUI exited during startup; see the output above"
+                    + (f" or in the full log: {log_path}." if log_path
+                       else "."))
                 return proc.returncode or 1
             log(f"ComfyUI did not answer on {url} within {SERVER_WAIT_TIMEOUT}s; "
                 "it may still be loading. Check the window above.")
         proc.wait()
+        pump.join(timeout=5)
         return proc.returncode or 0
     except KeyboardInterrupt:
         log("Stopping ComfyUI ...")
@@ -926,6 +1109,7 @@ def main() -> int:
             proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
             proc.kill()
+        pump.join(timeout=5)
         log("Stopped.")
         return 0
 
